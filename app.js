@@ -499,23 +499,79 @@ function setInventoryOverride(projectId, val) {
   saveSettingsToDrive();
 }
 
-// Completed tasks for an inventory list (rolling ~90-day window, the API max).
+/* v87: completed ("stocked") items for an inventory list, back to DONE_FLOOR.
+
+   Until v86 this asked for one rolling 89-day window — the most Todoist's
+   by_completion_date endpoint returns per request ("must not exceed 3
+   months"). Anything checked off as stocked and left alone therefore fell
+   out of the app ~3 months later while still sitting, checked, in Todoist
+   (Peanut butter: checked Jul 8, gone ~Oct 6; ~86 items by late Nov).
+
+   Now: the recent 89 days are always fetched fresh. Everything older, back
+   to DONE_FLOOR, is fetched in 89-day chunks and kept per list in
+   localStorage (hub.doneOld.<id>), refreshed weekly — so an old item
+   deleted in Todoist drops out within a week, and a normal load costs one
+   or two requests per store, not one per quarter since July. Items that
+   were reopened since are already filtered out by callers (open ids win). */
+const DONE_FLOOR_MS = Date.parse("2026-07-01T00:00:00Z"); // store lists started 2026-07-07
+const DONE_WIN_MS = 89 * 86400000;
+const DONE_OLD_TTL_MS = 7 * 86400000;
+
+async function fetchCompletedWindow(projectId, sinceMs, untilMs) {
+  if (untilMs <= sinceMs) return [];
+  const items = await todoistFetchAll("/tasks/completed/by_completion_date?project_id=" + projectId +
+    "&since=" + encodeURIComponent(new Date(sinceMs).toISOString()) +
+    "&until=" + encodeURIComponent(new Date(untilMs).toISOString()));
+  return (items || []).map(it => ({
+    id: it.taskId || it.task_id || it.id,
+    projectId, // v73: completed rows need it so the store picker can read them
+    content: it.content,
+    description: it.description || "",
+    labels: it.labels || [],
+    priority: it.priority,
+    sectionId: it.sectionId || it.section_id || null,
+    childOrder: it.childOrder ?? it.child_order ?? null, // v62: manual order
+  }));
+}
+
+async function fetchOlderCompleted(projectId, olderUntilMs, now) {
+  const key = "hub.doneOld." + projectId;
+  let cache = null;
+  try { cache = JSON.parse(localStorage.getItem(key) || "null"); } catch (_) {}
+  if (cache && Array.isArray(cache.items) && now - cache.fetchedAt < DONE_OLD_TTL_MS &&
+      cache.until <= olderUntilMs) {
+    // Cache covers [floor, cache.until]; fill the few days since then.
+    const gap = olderUntilMs - cache.until > 60000
+      ? await fetchCompletedWindow(projectId, cache.until, olderUntilMs) : [];
+    return cache.items.concat(gap);
+  }
+  const wins = [];
+  for (let s = DONE_FLOOR_MS; s < olderUntilMs; s += DONE_WIN_MS) {
+    wins.push([s, Math.min(s + DONE_WIN_MS, olderUntilMs)]);
+  }
+  const parts = await Promise.all(wins.map(([a, b]) => fetchCompletedWindow(projectId, a, b)));
+  const items = parts.flat();
+  try {
+    localStorage.setItem(key, JSON.stringify({ fetchedAt: now, until: olderUntilMs, items }));
+  } catch (_) {} // storage full/blocked → still correct, just refetched next time
+  return items;
+}
+
 async function fetchCompletedItems(projectId) {
   try {
-    const since = new Date(Date.now() - 89 * 86400000).toISOString();
-    const until = new Date().toISOString();
-    const items = await todoistFetchAll("/tasks/completed/by_completion_date?project_id=" + projectId +
-      "&since=" + encodeURIComponent(since) + "&until=" + encodeURIComponent(until));
-    return (items || []).map(it => ({
-      id: it.taskId || it.task_id || it.id,
-      projectId, // v73: completed rows need it so the store picker can read them
-      content: it.content,
-      description: it.description || "",
-      labels: it.labels || [],
-      priority: it.priority,
-      sectionId: it.sectionId || it.section_id || null,
-      childOrder: it.childOrder ?? it.child_order ?? null, // v62: manual order
-    }));
+    const now = Date.now();
+    const recentSince = Math.max(DONE_FLOOR_MS, now - DONE_WIN_MS);
+    const [recent, older] = await Promise.all([
+      fetchCompletedWindow(projectId, recentSince, now),
+      recentSince > DONE_FLOOR_MS
+        ? fetchOlderCompleted(projectId, recentSince, now).catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    // Dedupe by id; the recent window wins (a re-checked item's newest record).
+    const byId = new Map();
+    older.forEach(it => { if (it.id) byId.set(it.id, it); });
+    recent.forEach(it => { if (it.id) byId.set(it.id, it); });
+    return [...byId.values()];
   } catch (_) { return []; } // endpoint unavailable → behave like a normal list
 }
 
